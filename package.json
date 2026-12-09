@@ -10,6 +10,7 @@
     "test": "esbuild tests/phase3.test.ts --bundle --platform=node --format=esm --packages=external --outfile=.tmp-tests/phase3.test.mjs && node --test .tmp-tests/phase3.test.mjs"
   },
   "dependencies": {
+    "@floating-ui/dom": "^1.8.0",
     "@tiptap/extension-placeholder": "^3.35.1",
     "@tiptap/extension-task-item": "^3.35.1",
     "@tiptap/extension-task-list": "^3.35.1",
