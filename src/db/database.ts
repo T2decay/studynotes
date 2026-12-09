@@ -11,7 +11,7 @@ import type {
 import { createEmptyTypedDoc } from '../editor/extractDocData';
 
 export const DB_SCHEMA_VERSION = 2;
-export const APP_VERSION = '0.2.0';
+export const APP_VERSION = '0.3.0';
 
 /**
  * Local IndexedDB database powered by Dexie.js.

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { RotateCcw, X } from 'lucide-react';
+import { RotateCcw, Share, X } from 'lucide-react';
 import { db } from './db/database';
 import {
   buildFolderTree,
@@ -8,6 +8,7 @@ import {
   deleteFolderSafely,
   flattenFolderTree,
   getFolderDeleteImpact,
+  getFolderPathLabel,
   recolorFolder,
   renameFolder,
   reorderFolder,
@@ -26,21 +27,36 @@ import {
   SETTING_KEYS,
   formatLastBackupLabel,
   isBackupReminderDue,
+  resolveAiDestinations,
+  resolveAiPromptPresets,
   setSetting,
 } from './db/settings';
 import { undoLastRestore } from './storage/backup';
+import {
+  noteToMarkdown,
+  noteToPlainText,
+  sanitizeFilename,
+} from './export/markdown';
+import {
+  buildMailtoDraft,
+  copyTextToClipboard,
+  deliverFile,
+  triggerDownload,
+} from './export/delivery';
 import type { ActionItem, Folder, Note } from './types/models';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { FolderEditorDialog } from './components/FolderEditorDialog';
 import { NoteWorkspace } from './components/NoteWorkspace';
 import { OpenActionItemsView } from './components/OpenActionItemsView';
+import { SendToAiDialog } from './components/SendToAiDialog';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar, type SidebarFilter } from './components/Sidebar';
 
 type ToastState =
   | { kind: 'info'; message: string }
   | { kind: 'undo-restore'; message: string }
-  | { kind: 'undo-action-item'; message: string; itemId: string };
+  | { kind: 'undo-action-item'; message: string; itemId: string }
+  | { kind: 'ready-to-share'; message: string; file: File };
 
 export function App() {
   // Live reactive queries from IndexedDB (updates automatically across the UI)
@@ -85,6 +101,21 @@ export function App() {
       ? (settingsMap.get(SETTING_KEYS.sidebarCollapsed) as boolean)
       : false;
 
+  const userEmail =
+    typeof settingsMap.get(SETTING_KEYS.userEmail) === 'string'
+      ? (settingsMap.get(SETTING_KEYS.userEmail) as string)
+      : '';
+
+  const aiPromptPresets = useMemo(
+    () => resolveAiPromptPresets(settingsMap.get(SETTING_KEYS.aiPromptPresets)),
+    [settingsMap]
+  );
+
+  const aiDestinations = useMemo(
+    () => resolveAiDestinations(settingsMap.get(SETTING_KEYS.aiDestinations)),
+    [settingsMap]
+  );
+
   // Local UI state
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [sidebarWidth, setSidebarWidth] = useState(DEFAULT_SIDEBAR_WIDTH);
@@ -94,13 +125,13 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedNoteId, setSelectedNoteId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [sendToAiOpen, setSendToAiOpen] = useState(false);
+  const [sharingPdf, setSharingPdf] = useState(false);
   const [reminderDismissed, setReminderDismissed] = useState(false);
 
-  // Toast banner for post-restore Undo and action-item completion Undo
   const [toast, setToast] = useState<ToastState | null>(null);
   const [undoBusy, setUndoBusy] = useState(false);
 
-  // Folder create/edit dialog state
   const [folderDialog, setFolderDialog] = useState<{
     open: boolean;
     mode: 'create' | 'edit';
@@ -108,7 +139,6 @@ export function App() {
     editing: Folder | null;
   }>({ open: false, mode: 'create', parent: null, editing: null });
 
-  // Destructive confirmation dialogs
   const [pendingDeleteFolder, setPendingDeleteFolder] = useState<{
     folder: Folder;
     subfolderCount: number;
@@ -124,7 +154,6 @@ export function App() {
     setSidebarCollapsed(savedSidebarCollapsed);
   }, [savedSidebarCollapsed]);
 
-  // Derived folder lookups & tree
   const folderById = useMemo(
     () => new Map(folders.map((f) => [f.id, f])),
     [folders]
@@ -132,7 +161,6 @@ export function App() {
   const folderTree = useMemo(() => buildFolderTree(folders), [folders]);
   const flatFolders = useMemo(() => flattenFolderTree(folderTree), [folderTree]);
 
-  // Note counts per folder & unfiled
   const { noteCountsByFolder, unfiledNoteCount, oldestNoteCreatedAt } = useMemo(() => {
     const counts = new Map<string, number>();
     let unfiled = 0;
@@ -155,7 +183,6 @@ export function App() {
     };
   }, [notes, folderById]);
 
-  // Open action item counts (total + per note)
   const { openActionItemCount, openActionCountsByNote } = useMemo(() => {
     const validNoteIds = new Set(notes.map((n) => n.id));
     const perNote = new Map<string, number>();
@@ -170,7 +197,6 @@ export function App() {
     return { openActionItemCount: total, openActionCountsByNote: perNote };
   }, [actionItems, notes]);
 
-  // Filtered notes for the sidebar note list (searches title, folder name, AND typed body text)
   const visibleNotes = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (q) {
@@ -191,7 +217,6 @@ export function App() {
     return notes.filter((n) => n.folderId === filter.folderId);
   }, [notes, filter, searchQuery, folderById]);
 
-  // Selected note & its live page count
   const selectedNote = useMemo(
     () => notes.find((n) => n.id === selectedNoteId) ?? null,
     [notes, selectedNoteId]
@@ -212,7 +237,7 @@ export function App() {
     }
   }, [filter, folderById]);
 
-  // Handlers
+  // --- Core note & sidebar handlers ---
   const handleToggleSidebar = useCallback(() => {
     setSidebarCollapsed((prev) => {
       const next = !prev;
@@ -251,17 +276,137 @@ export function App() {
     }
   }, [sidebarCollapsed]);
 
-  // Global app shortcuts using Ctrl+Option (⌃⌥) matched on `e.code`.
-  // Why Ctrl+Option + e.code?
-  // 1. Safari & Chrome on Mac intercept Cmd+N, Cmd+,, Cmd+Shift+A, Cmd+Shift+M, and Cmd+K
-  //    before web apps see them; Ctrl+Option reaches the app in Safari, Chrome, and Dock/Home Screen apps.
-  // 2. Holding Option on Mac changes `e.key` to special symbols (e.g. '˜', 'µ'), whereas `e.code`
-  //    always reports the physical key ('KeyN', 'KeyM', 'Comma', etc.).
+  // --- Phase 3 Share & Export handlers ---
+  const buildPdfFileForNote = useCallback(
+    async (note: Note): Promise<File> => {
+      // Lazy-load pdf.ts (which dynamically imports pdf-lib) on demand
+      const { buildNotePdfBytes } = await import('./export/pdf');
+      const folderLabel = getFolderPathLabel(note.folderId, folderById);
+      const pdfBytes = await buildNotePdfBytes(note, { folderLabel });
+      const fileName = sanitizeFilename(note.title, 'pdf');
+      const copy = new Uint8Array(pdfBytes.byteLength);
+      copy.set(pdfBytes);
+      return new File([copy.buffer], fileName, { type: 'application/pdf' });
+    },
+    [folderById]
+  );
+
+  const handleSharePdf = useCallback(
+    async (note: Note) => {
+      setSharingPdf(true);
+      try {
+        const pdfFile = await buildPdfFileForNote(note);
+        const result = await deliverFile(pdfFile, { preferShareSheet: true });
+        if (result.status === 'downloaded') {
+          setToast({ kind: 'info', message: `Downloaded ${result.fileName}` });
+        } else if (result.status === 'ready_to_share') {
+          setToast({
+            kind: 'ready-to-share',
+            message: `${result.fileName} is ready.`,
+            file: result.file,
+          });
+        }
+      } catch (err) {
+        setToast({
+          kind: 'info',
+          message:
+            err instanceof Error ? err.message : 'Could not build PDF for sharing.',
+        });
+      } finally {
+        setSharingPdf(false);
+      }
+    },
+    [buildPdfFileForNote]
+  );
+
+  const handleDownloadPdf = useCallback(
+    async (note: Note) => {
+      setSharingPdf(true);
+      try {
+        const pdfFile = await buildPdfFileForNote(note);
+        triggerDownload(pdfFile);
+        setToast({ kind: 'info', message: `Downloaded ${pdfFile.name}` });
+      } catch (err) {
+        setToast({
+          kind: 'info',
+          message:
+            err instanceof Error ? err.message : 'Could not generate PDF file.',
+        });
+      } finally {
+        setSharingPdf(false);
+      }
+    },
+    [buildPdfFileForNote]
+  );
+
+  const handleExportMarkdown = useCallback(async (note: Note) => {
+    const md = noteToMarkdown(note);
+    const file = new File([md], sanitizeFilename(note.title, 'md'), {
+      type: 'text/markdown;charset=utf-8',
+    });
+    const result = await deliverFile(file, { preferShareSheet: true });
+    if (result.status === 'downloaded') {
+      setToast({ kind: 'info', message: `Exported ${result.fileName}` });
+    }
+  }, []);
+
+  const handleExportPlainText = useCallback(
+    async (note: Note) => {
+      const folderLabel = getFolderPathLabel(note.folderId, folderById);
+      const txt = noteToPlainText(note, { folderLabel });
+      const file = new File([txt], sanitizeFilename(note.title, 'txt'), {
+        type: 'text/plain;charset=utf-8',
+      });
+      const result = await deliverFile(file, { preferShareSheet: true });
+      if (result.status === 'downloaded') {
+        setToast({ kind: 'info', message: `Exported ${result.fileName}` });
+      }
+    },
+    [folderById]
+  );
+
+  const handleEmailNote = useCallback(
+    async (note: Note) => {
+      if (!userEmail.trim()) {
+        setSettingsOpen(true);
+        setToast({
+          kind: 'info',
+          message: 'Add your email address in Settings to use "Email to me".',
+        });
+        return;
+      }
+
+      const folderLabel = getFolderPathLabel(note.folderId, folderById);
+      const body = noteToPlainText(note, { includeTitle: false, folderLabel });
+      const draft = buildMailtoDraft({
+        to: userEmail,
+        subject: note.title || 'Untitled Note',
+        body,
+      });
+
+      if (draft.truncated) {
+        await copyTextToClipboard(body);
+        setToast({
+          kind: 'info',
+          message:
+            'Opened email draft (long note truncated; full text copied to clipboard).',
+        });
+      }
+
+      const link = document.createElement('a');
+      link.href = draft.href;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    },
+    [userEmail, folderById]
+  );
+
+  // Global app shortcuts using Ctrl+Option (⌃⌥) matched on physical `e.code`.
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (!e.ctrlKey || !e.altKey || e.metaKey || e.shiftKey) return;
 
-      // Allow Ctrl+Option+, to toggle Settings; ignore other global shortcuts while a modal is open
       if (folderDialog.open || pendingDeleteFolder || pendingDeleteNote) {
         return;
       }
@@ -270,6 +415,14 @@ export function App() {
           e.preventDefault();
           e.stopPropagation();
           setSettingsOpen(false);
+        }
+        return;
+      }
+      if (sendToAiOpen) {
+        if (e.code === 'KeyI') {
+          e.preventDefault();
+          e.stopPropagation();
+          setSendToAiOpen(false);
         }
         return;
       }
@@ -305,6 +458,20 @@ export function App() {
           e.stopPropagation();
           setSettingsOpen(true);
           break;
+        case 'KeyS':
+          if (activeView === 'note' && selectedNote) {
+            e.preventDefault();
+            e.stopPropagation();
+            void handleSharePdf(selectedNote);
+          }
+          break;
+        case 'KeyI':
+          if (activeView === 'note' && selectedNote) {
+            e.preventDefault();
+            e.stopPropagation();
+            setSendToAiOpen(true);
+          }
+          break;
       }
     };
 
@@ -312,13 +479,17 @@ export function App() {
     return () => window.removeEventListener('keydown', handleKeyDown, { capture: true });
   }, [
     settingsOpen,
+    sendToAiOpen,
     folderDialog.open,
     pendingDeleteFolder,
     pendingDeleteNote,
+    activeView,
+    selectedNote,
     handleCreateNote,
     handleCreateMeetingNote,
     handleFocusSearch,
     handleToggleSidebar,
+    handleSharePdf,
   ]);
 
   const handleSaveTypedDoc = useCallback(
@@ -387,7 +558,7 @@ export function App() {
     setPendingDeleteNote(null);
   };
 
-  const handleToastUndo = async () => {
+  const handleToastAction = async () => {
     if (!toast) return;
     if (toast.kind === 'undo-restore') {
       setUndoBusy(true);
@@ -408,6 +579,10 @@ export function App() {
     } else if (toast.kind === 'undo-action-item') {
       await updateActionItem(toast.itemId, { checked: false });
       setToast(null);
+    } else if (toast.kind === 'ready-to-share') {
+      const file = toast.file;
+      setToast(null);
+      await deliverFile(file, { preferShareSheet: true });
     }
   };
 
@@ -486,6 +661,7 @@ export function App() {
           pageCount={selectedNotePageCount}
           flatFolders={flatFolders}
           sidebarCollapsed={sidebarCollapsed}
+          sharingPdf={sharingPdf}
           onToggleSidebar={handleToggleSidebar}
           onOpenSettings={() => setSettingsOpen(true)}
           onCreateNote={() => void handleCreateNote()}
@@ -494,11 +670,17 @@ export function App() {
           onRenameNote={(id, title) => void renameNote(id, title)}
           onSaveTypedDoc={handleSaveTypedDoc}
           onMoveNote={(id, folderId) => void moveNoteToFolder(id, folderId)}
+          onSharePdf={(n) => void handleSharePdf(n)}
+          onDownloadPdf={(n) => void handleDownloadPdf(n)}
+          onExportMarkdown={(n) => void handleExportMarkdown(n)}
+          onExportPlainText={(n) => void handleExportPlainText(n)}
+          onEmailNote={(n) => void handleEmailNote(n)}
+          onOpenSendToAi={() => setSendToAiOpen(true)}
           onRequestDeleteNote={setPendingDeleteNote}
         />
       )}
 
-      {/* Notification toast with one-tap Undo (for restore rollback or action item check-off) */}
+      {/* Notification toast (Undo restore, Undo action item, or 1-tap Share PDF fallback) */}
       {toast && (
         <div className="fixed bottom-5 right-5 z-40 max-w-md rounded-2xl bg-slate-900 dark:bg-slate-800 text-white shadow-xl border border-slate-700 px-4 py-3 flex items-center gap-3">
           <span className="text-sm">{toast.message}</span>
@@ -506,11 +688,21 @@ export function App() {
             <button
               type="button"
               disabled={undoBusy}
-              onClick={() => void handleToastUndo()}
+              onClick={() => void handleToastAction()}
               className="min-h-9 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold flex items-center gap-1.5 shrink-0 disabled:opacity-50"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               {undoBusy ? 'Undoing…' : 'Undo'}
+            </button>
+          )}
+          {toast.kind === 'ready-to-share' && (
+            <button
+              type="button"
+              onClick={() => void handleToastAction()}
+              className="min-h-9 px-3 rounded-xl bg-blue-500 hover:bg-blue-400 text-white text-xs font-semibold flex items-center gap-1.5 shrink-0"
+            >
+              <Share className="w-3.5 h-3.5" />
+              Share PDF
             </button>
           )}
           <button
@@ -523,6 +715,17 @@ export function App() {
           </button>
         </div>
       )}
+
+      {/* Send to AI Dialog */}
+      <SendToAiDialog
+        open={sendToAiOpen}
+        note={selectedNote}
+        presets={aiPromptPresets}
+        destinations={aiDestinations}
+        onClose={() => setSendToAiOpen(false)}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onComplete={(message) => setToast({ kind: 'info', message })}
+      />
 
       {/* Create / Rename / Recolor Folder Dialog */}
       <FolderEditorDialog
@@ -595,6 +798,9 @@ export function App() {
         open={settingsOpen}
         lastBackupAt={lastBackupAt}
         preRestoreBackupAt={preRestoreBackupAt}
+        userEmail={userEmail}
+        aiPromptPresets={aiPromptPresets}
+        aiDestinations={aiDestinations}
         onClose={() => setSettingsOpen(false)}
         onRestored={(message, canUndo) => {
           setSelectedNoteId(null);

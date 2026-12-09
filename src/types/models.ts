@@ -142,6 +142,20 @@ export interface SettingEntry {
   value: unknown;
 }
 
+export interface AiPromptPreset {
+  id: string;
+  name: string;
+  prompt: string;
+  isBuiltIn?: boolean;
+}
+
+export interface AiDestination {
+  id: string;
+  name: string;
+  url: string;
+  isBuiltIn?: boolean;
+}
+
 export interface BackupManifest {
   format: 'studynotes-backup';
   schemaVersion: number;

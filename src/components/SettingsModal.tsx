@@ -2,18 +2,30 @@ import { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Download,
+  ExternalLink,
   HardDrive,
   Keyboard,
+  Mail,
+  Pencil,
+  Plus,
   RotateCcw,
   Share,
   ShieldCheck,
+  Sparkles,
+  Trash2,
   Upload,
   Wifi,
   WifiOff,
   X,
 } from 'lucide-react';
 import { APP_VERSION } from '../db/database';
-import { formatLastBackupLabel } from '../db/settings';
+import {
+  DEFAULT_AI_DESTINATIONS,
+  DEFAULT_AI_PROMPT_PRESETS,
+  SETTING_KEYS,
+  formatLastBackupLabel,
+  setSetting,
+} from '../db/settings';
 import { getStorageStatus, type StorageStatus } from '../storage/opfs';
 import {
   SafetySnapshotError,
@@ -28,13 +40,21 @@ import {
   undoLastRestore,
   type BackupSizeEstimate,
 } from '../storage/backup';
-import type { BackupInspection, BackupProgress } from '../types/models';
+import type {
+  AiDestination,
+  AiPromptPreset,
+  BackupInspection,
+  BackupProgress,
+} from '../types/models';
 import { ConfirmDialog } from './ConfirmDialog';
 
 interface SettingsModalProps {
   open: boolean;
   lastBackupAt: number | null;
   preRestoreBackupAt: number | null;
+  userEmail: string;
+  aiPromptPresets: AiPromptPreset[];
+  aiDestinations: AiDestination[];
   onClose: () => void;
   onRestored: (message: string, canUndo: boolean) => void;
 }
@@ -49,6 +69,8 @@ const SHORTCUTS = [
   { keys: '⌃ ⌥ M', label: 'New Meeting Note' },
   { keys: '⌃ ⌥ K', label: 'Search notes' },
   { keys: '⌃ ⌥ A', label: 'Open Action Items' },
+  { keys: '⌃ ⌥ S', label: 'Share note as PDF' },
+  { keys: '⌃ ⌥ I', label: 'Send to AI' },
   { keys: '⌃ ⌥ \\', label: 'Toggle sidebar' },
   { keys: '⌃ ⌥ ,', label: 'Settings & Backup' },
   { keys: '⌃ ⌥ 1–3', label: 'Heading 1, 2, or 3 (in editor)' },
@@ -61,13 +83,17 @@ const SHORTCUTS = [
 
 /**
  * Settings modal built on the native HTML <dialog> element.
- * Handles full backup export, safe restore with automatic pre-restore snapshot,
- * undo last restore, estimated backup size, storage info, and Mac shortcut reference.
+ * Handles Share/Email/AI customization (presets & named project URLs),
+ * full backup export, safe restore with automatic pre-restore snapshot,
+ * Mac shortcut reference, and device storage info.
  */
 export function SettingsModal({
   open,
   lastBackupAt,
   preRestoreBackupAt,
+  userEmail,
+  aiPromptPresets,
+  aiDestinations,
   onClose,
   onRestored,
 }: SettingsModalProps) {
@@ -79,6 +105,20 @@ export function SettingsModal({
   const [safetyAvailable, setSafetyAvailable] = useState(false);
   const [hasCurrentData, setHasCurrentData] = useState(false);
   const [isOnline, setIsOnline] = useState(() => navigator.onLine);
+
+  // Email draft state (persists to Dexie settings)
+  const [emailDraft, setEmailDraft] = useState(userEmail);
+
+  // Inline editor state for AI Prompt Presets
+  const [editingPresetId, setEditingPresetId] = useState<string | null>(null);
+  const [presetNameDraft, setPresetNameDraft] = useState('');
+  const [presetPromptDraft, setPresetPromptDraft] = useState('');
+
+  // Inline editor state for AI Destinations
+  const [editingDestId, setEditingDestId] = useState<string | null>(null);
+  const [destNameDraft, setDestNameDraft] = useState('');
+  const [destUrlDraft, setDestUrlDraft] = useState('');
+  const [destError, setDestError] = useState<string | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<BackupProgress | null>(null);
@@ -114,12 +154,19 @@ export function SettingsModal({
   };
 
   useEffect(() => {
+    setEmailDraft(userEmail);
+  }, [userEmail]);
+
+  useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
 
     if (open) {
       setStatusMessage(null);
       setPendingShareFile(null);
+      setEditingPresetId(null);
+      setEditingDestId(null);
+      setDestError(null);
       void refreshStats();
       if (!dialog.open) {
         dialog.showModal();
@@ -140,6 +187,115 @@ export function SettingsModal({
     };
   }, []);
 
+  // --- Email & AI settings handlers ---
+  const commitEmail = () => {
+    const trimmed = emailDraft.trim();
+    setEmailDraft(trimmed);
+    if (trimmed !== userEmail) {
+      void setSetting(SETTING_KEYS.userEmail, trimmed);
+    }
+  };
+
+  const startNewPreset = () => {
+    setEditingPresetId('__new__');
+    setPresetNameDraft('');
+    setPresetPromptDraft('');
+  };
+
+  const startEditPreset = (preset: AiPromptPreset) => {
+    setEditingPresetId(preset.id);
+    setPresetNameDraft(preset.name);
+    setPresetPromptDraft(preset.prompt);
+  };
+
+  const savePreset = async () => {
+    const name = presetNameDraft.trim();
+    const prompt = presetPromptDraft.trim();
+    if (!name || !prompt) return;
+
+    const next =
+      editingPresetId === '__new__'
+        ? [
+            ...aiPromptPresets,
+            { id: crypto.randomUUID(), name, prompt, isBuiltIn: false },
+          ]
+        : aiPromptPresets.map((p) =>
+            p.id === editingPresetId ? { ...p, name, prompt } : p
+          );
+
+    await setSetting(SETTING_KEYS.aiPromptPresets, next);
+    setEditingPresetId(null);
+  };
+
+  const deletePreset = async (id: string) => {
+    const next = aiPromptPresets.filter((p) => p.id !== id);
+    await setSetting(SETTING_KEYS.aiPromptPresets, next);
+    if (editingPresetId === id) setEditingPresetId(null);
+  };
+
+  const resetPresets = async () => {
+    await setSetting(SETTING_KEYS.aiPromptPresets, DEFAULT_AI_PROMPT_PRESETS);
+    setEditingPresetId(null);
+  };
+
+  const startNewDest = () => {
+    setEditingDestId('__new__');
+    setDestNameDraft('');
+    setDestUrlDraft('https://');
+    setDestError(null);
+  };
+
+  const startEditDest = (dest: AiDestination) => {
+    setEditingDestId(dest.id);
+    setDestNameDraft(dest.name);
+    setDestUrlDraft(dest.url);
+    setDestError(null);
+  };
+
+  const saveDest = async () => {
+    const name = destNameDraft.trim();
+    const rawUrl = destUrlDraft.trim();
+    if (!name || !rawUrl) return;
+
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        setDestError('URL must start with https:// or http://');
+        return;
+      }
+    } catch {
+      setDestError('Please enter a valid URL (e.g. https://claude.ai/project/...)');
+      return;
+    }
+
+    const next =
+      editingDestId === '__new__'
+        ? [
+            ...aiDestinations,
+            { id: crypto.randomUUID(), name, url: rawUrl, isBuiltIn: false },
+          ]
+        : aiDestinations.map((d) =>
+            d.id === editingDestId ? { ...d, name, url: rawUrl } : d
+          );
+
+    await setSetting(SETTING_KEYS.aiDestinations, next);
+    setEditingDestId(null);
+    setDestError(null);
+  };
+
+  const deleteDest = async (id: string) => {
+    const next = aiDestinations.filter((d) => d.id !== id);
+    await setSetting(SETTING_KEYS.aiDestinations, next);
+    if (editingDestId === id) setEditingDestId(null);
+  };
+
+  const resetDests = async () => {
+    await setSetting(SETTING_KEYS.aiDestinations, DEFAULT_AI_DESTINATIONS);
+    setEditingDestId(null);
+    setDestError(null);
+  };
+
+  // --- Backup & restore handlers ---
   const handleBackup = async () => {
     setBusy(true);
     setStatusMessage(null);
@@ -349,8 +505,247 @@ export function SettingsModal({
           </div>
 
           <div className="overflow-y-auto p-6 space-y-6">
+            {/* Share, Email & AI Settings */}
+            <section className="space-y-4">
+              <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                <Sparkles className="w-3.5 h-3.5" />
+                Email &amp; Send to AI
+              </h3>
+
+              {/* Email address for "Email to me" */}
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 p-4 space-y-2">
+                <label
+                  htmlFor="settings-user-email"
+                  className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200"
+                >
+                  <Mail className="w-3.5 h-3.5 text-slate-400" />
+                  My email address (for &ldquo;Email to me&rdquo;)
+                </label>
+                <input
+                  id="settings-user-email"
+                  type="email"
+                  value={emailDraft}
+                  onChange={(e) => setEmailDraft(e.target.value)}
+                  onBlur={commitEmail}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') e.currentTarget.blur();
+                  }}
+                  placeholder="you@example.com"
+                  className="w-full min-h-10 px-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Opens a prefilled plain-text draft in your mail app. To attach a PDF,
+                  use the toolbar Share button instead.
+                </p>
+              </div>
+
+              {/* AI Prompt Presets */}
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                    AI Prompt Presets
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void resetPresets()}
+                      className="text-[11px] text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 underline underline-offset-2"
+                    >
+                      Reset defaults
+                    </button>
+                    <button
+                      type="button"
+                      onClick={startNewPreset}
+                      className="inline-flex items-center gap-1 min-h-8 px-2.5 rounded-lg text-xs font-semibold text-blue-700 dark:text-blue-300 bg-blue-500/12 hover:bg-blue-500/20"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Add
+                    </button>
+                  </div>
+                </div>
+
+                {editingPresetId && (
+                  <div className="rounded-xl bg-white dark:bg-slate-900 border border-blue-300 dark:border-blue-800 p-3 space-y-2.5">
+                    <input
+                      type="text"
+                      value={presetNameDraft}
+                      onChange={(e) => setPresetNameDraft(e.target.value)}
+                      placeholder="Preset name (e.g. Executive summary)"
+                      className="w-full min-h-9 px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                    <textarea
+                      rows={3}
+                      value={presetPromptDraft}
+                      onChange={(e) => setPresetPromptDraft(e.target.value)}
+                      placeholder="Prompt instructions pasted above your note…"
+                      className="w-full p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setEditingPresetId(null)}
+                        className="min-h-8 px-3 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!presetNameDraft.trim() || !presetPromptDraft.trim()}
+                        onClick={() => void savePreset()}
+                        className="min-h-8 px-3 rounded-lg text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-40"
+                      >
+                        Save preset
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="divide-y divide-slate-200/70 dark:divide-slate-800">
+                  {aiPromptPresets.map((preset) => (
+                    <div
+                      key={preset.id}
+                      className="py-2 first:pt-0 last:pb-0 flex items-start gap-2"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
+                          {preset.name}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2">
+                          {preset.prompt}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => startEditPreset(preset)}
+                        aria-label={`Edit ${preset.name}`}
+                        className="min-h-8 min-w-8 flex items-center justify-center rounded-lg text-slate-400 hover:text-blue-600 hover:bg-slate-200/60 dark:hover:bg-slate-800"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void deletePreset(preset.id)}
+                        aria-label={`Delete ${preset.name}`}
+                        className="min-h-8 min-w-8 flex items-center justify-center rounded-lg text-slate-400 hover:text-red-600 hover:bg-slate-200/60 dark:hover:bg-slate-800"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* AI Destinations (including custom project URLs) */}
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                    AI Destinations &amp; Projects
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void resetDests()}
+                      className="text-[11px] text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 underline underline-offset-2"
+                    >
+                      Reset defaults
+                    </button>
+                    <button
+                      type="button"
+                      onClick={startNewDest}
+                      className="inline-flex items-center gap-1 min-h-8 px-2.5 rounded-lg text-xs font-semibold text-blue-700 dark:text-blue-300 bg-blue-500/12 hover:bg-blue-500/20"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Add
+                    </button>
+                  </div>
+                </div>
+
+                {editingDestId && (
+                  <div className="rounded-xl bg-white dark:bg-slate-900 border border-blue-300 dark:border-blue-800 p-3 space-y-2.5">
+                    <input
+                      type="text"
+                      value={destNameDraft}
+                      onChange={(e) => setDestNameDraft(e.target.value)}
+                      placeholder="Name (e.g. MRI Operations (Claude Project))"
+                      className="w-full min-h-9 px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                    <input
+                      type="url"
+                      value={destUrlDraft}
+                      onChange={(e) => {
+                        setDestUrlDraft(e.target.value);
+                        setDestError(null);
+                      }}
+                      placeholder="https://claude.ai/project/..."
+                      className="w-full min-h-9 px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                    {destError && (
+                      <p className="text-[11px] text-red-600 dark:text-red-400">
+                        {destError}
+                      </p>
+                    )}
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingDestId(null);
+                          setDestError(null);
+                        }}
+                        className="min-h-8 px-3 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!destNameDraft.trim() || !destUrlDraft.trim()}
+                        onClick={() => void saveDest()}
+                        className="min-h-8 px-3 rounded-lg text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-40"
+                      >
+                        Save destination
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="divide-y divide-slate-200/70 dark:divide-slate-800">
+                  {aiDestinations.map((dest) => (
+                    <div
+                      key={dest.id}
+                      className="py-2 first:pt-0 last:pb-0 flex items-center gap-2"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
+                          {dest.name}
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-400 truncate">
+                          {dest.url}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => startEditDest(dest)}
+                        aria-label={`Edit ${dest.name}`}
+                        className="min-h-8 min-w-8 flex items-center justify-center rounded-lg text-slate-400 hover:text-blue-600 hover:bg-slate-200/60 dark:hover:bg-slate-800"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void deleteDest(dest.id)}
+                        aria-label={`Delete ${dest.name}`}
+                        className="min-h-8 min-w-8 flex items-center justify-center rounded-lg text-slate-400 hover:text-red-600 hover:bg-slate-200/60 dark:hover:bg-slate-800"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </section>
+
             {/* Backup & Restore section */}
-            <section className="space-y-3">
+            <section className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                 Backup &amp; Restore
               </h3>
@@ -475,9 +870,9 @@ export function SettingsModal({
               </div>
 
               <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                Saves one <code className="font-mono">.studynotes.zip</code> file to
-                Files / iCloud Drive (or Downloads on Mac). Includes all typed notes,
-                action items, folders, and attachments.
+                Saves one <code className="font-mono">.studynotes.zip</code> file
+                including all notes, folders, action items, email address, AI presets,
+                and project destinations.
               </p>
             </section>
 
