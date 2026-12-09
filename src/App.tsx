@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { RotateCcw, X } from 'lucide-react';
 import { db } from './db/database';
@@ -12,7 +12,15 @@ import {
   renameFolder,
   reorderFolder,
 } from './db/folders';
-import { createNote, deleteNote, moveNoteToFolder, renameNote } from './db/notes';
+import {
+  createMeetingNote,
+  createNote,
+  deleteNote,
+  moveNoteToFolder,
+  renameNote,
+  saveTypedNoteContent,
+  updateActionItem,
+} from './db/notes';
 import {
   DEFAULT_SIDEBAR_WIDTH,
   SETTING_KEYS,
@@ -21,12 +29,18 @@ import {
   setSetting,
 } from './db/settings';
 import { undoLastRestore } from './storage/backup';
-import type { Folder, Note } from './types/models';
+import type { ActionItem, Folder, Note } from './types/models';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { FolderEditorDialog } from './components/FolderEditorDialog';
 import { NoteWorkspace } from './components/NoteWorkspace';
+import { OpenActionItemsView } from './components/OpenActionItemsView';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar, type SidebarFilter } from './components/Sidebar';
+
+type ToastState =
+  | { kind: 'info'; message: string }
+  | { kind: 'undo-restore'; message: string }
+  | { kind: 'undo-action-item'; message: string; itemId: string };
 
 export function App() {
   // Live reactive queries from IndexedDB (updates automatically across the UI)
@@ -35,6 +49,11 @@ export function App() {
     () => db.notes.orderBy('updatedAt').reverse().toArray(),
     [],
     [] as Note[]
+  );
+  const actionItems = useLiveQuery(
+    () => db.actionItems.toArray(),
+    [],
+    [] as ActionItem[]
   );
   const settingsRows = useLiveQuery(() => db.settings.toArray(), [], []);
 
@@ -67,19 +86,18 @@ export function App() {
       : false;
 
   // Local UI state
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const [sidebarWidth, setSidebarWidth] = useState(DEFAULT_SIDEBAR_WIDTH);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [activeView, setActiveView] = useState<'note' | 'action-items'>('note');
   const [filter, setFilter] = useState<SidebarFilter>({ kind: 'all' });
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedNoteId, setSelectedNoteId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [reminderDismissed, setReminderDismissed] = useState(false);
 
-  // Toast banner shown right after a restore (includes one-tap Undo Restore)
-  const [toast, setToast] = useState<{
-    message: string;
-    canUndoRestore: boolean;
-  } | null>(null);
+  // Toast banner for post-restore Undo and action-item completion Undo
+  const [toast, setToast] = useState<ToastState | null>(null);
   const [undoBusy, setUndoBusy] = useState(false);
 
   // Folder create/edit dialog state
@@ -98,7 +116,6 @@ export function App() {
   } | null>(null);
   const [pendingDeleteNote, setPendingDeleteNote] = useState<Note | null>(null);
 
-  // Sync persisted sidebar preferences when loaded from Dexie
   useEffect(() => {
     setSidebarWidth(savedSidebarWidth);
   }, [savedSidebarWidth]);
@@ -138,16 +155,32 @@ export function App() {
     };
   }, [notes, folderById]);
 
-  // Filtered notes for the sidebar note list
+  // Open action item counts (total + per note)
+  const { openActionItemCount, openActionCountsByNote } = useMemo(() => {
+    const validNoteIds = new Set(notes.map((n) => n.id));
+    const perNote = new Map<string, number>();
+    let total = 0;
+
+    for (const item of actionItems) {
+      if (item.checked || !validNoteIds.has(item.noteId)) continue;
+      total++;
+      perNote.set(item.noteId, (perNote.get(item.noteId) ?? 0) + 1);
+    }
+
+    return { openActionItemCount: total, openActionCountsByNote: perNote };
+  }, [actionItems, notes]);
+
+  // Filtered notes for the sidebar note list (searches title, folder name, AND typed body text)
   const visibleNotes = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (q) {
       return notes.filter((note) => {
         const titleMatch = note.title.toLowerCase().includes(q);
+        const bodyMatch = (note.plainText ?? '').toLowerCase().includes(q);
         const folderName = note.folderId
           ? folderById.get(note.folderId)?.name.toLowerCase() ?? ''
           : 'unfiled';
-        return titleMatch || folderName.includes(q);
+        return titleMatch || bodyMatch || folderName.includes(q);
       });
     }
 
@@ -173,7 +206,6 @@ export function App() {
     0
   );
 
-  // If the currently filtered folder disappears (e.g. after delete/restore), reset to All Notes
   useEffect(() => {
     if (filter.kind === 'folder' && !folderById.has(filter.folderId)) {
       setFilter({ kind: 'all' });
@@ -181,18 +213,132 @@ export function App() {
   }, [filter, folderById]);
 
   // Handlers
-  const handleToggleSidebar = () => {
-    const next = !sidebarCollapsed;
-    setSidebarCollapsed(next);
-    void setSetting(SETTING_KEYS.sidebarCollapsed, next);
-  };
+  const handleToggleSidebar = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      void setSetting(SETTING_KEYS.sidebarCollapsed, next);
+      return next;
+    });
+  }, []);
 
-  const handleCreateNote = async () => {
+  const handleCreateNote = useCallback(async () => {
     const targetFolderId = filter.kind === 'folder' ? filter.folderId : null;
-    const created = await createNote({ folderId: targetFolderId });
+    const created = await createNote({ folderId: targetFolderId, kind: 'typed' });
     setSelectedNoteId(created.id);
-    if (searchQuery.trim()) {
-      setSearchQuery('');
+    setActiveView('note');
+    setSearchQuery('');
+  }, [filter]);
+
+  const handleCreateMeetingNote = useCallback(async () => {
+    const targetFolderId = filter.kind === 'folder' ? filter.folderId : null;
+    const created = await createMeetingNote(targetFolderId);
+    setSelectedNoteId(created.id);
+    setActiveView('note');
+    setSearchQuery('');
+  }, [filter]);
+
+  const handleFocusSearch = useCallback(() => {
+    if (sidebarCollapsed) {
+      setSidebarCollapsed(false);
+      void setSetting(SETTING_KEYS.sidebarCollapsed, false);
+      requestAnimationFrame(() => {
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      });
+    } else {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    }
+  }, [sidebarCollapsed]);
+
+  // Global app shortcuts using Ctrl+Option (⌃⌥) matched on `e.code`.
+  // Why Ctrl+Option + e.code?
+  // 1. Safari & Chrome on Mac intercept Cmd+N, Cmd+,, Cmd+Shift+A, Cmd+Shift+M, and Cmd+K
+  //    before web apps see them; Ctrl+Option reaches the app in Safari, Chrome, and Dock/Home Screen apps.
+  // 2. Holding Option on Mac changes `e.key` to special symbols (e.g. '˜', 'µ'), whereas `e.code`
+  //    always reports the physical key ('KeyN', 'KeyM', 'Comma', etc.).
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (!e.ctrlKey || !e.altKey || e.metaKey || e.shiftKey) return;
+
+      // Allow Ctrl+Option+, to toggle Settings; ignore other global shortcuts while a modal is open
+      if (folderDialog.open || pendingDeleteFolder || pendingDeleteNote) {
+        return;
+      }
+      if (settingsOpen) {
+        if (e.code === 'Comma') {
+          e.preventDefault();
+          e.stopPropagation();
+          setSettingsOpen(false);
+        }
+        return;
+      }
+
+      switch (e.code) {
+        case 'KeyN':
+          e.preventDefault();
+          e.stopPropagation();
+          void handleCreateNote();
+          break;
+        case 'KeyM':
+          e.preventDefault();
+          e.stopPropagation();
+          void handleCreateMeetingNote();
+          break;
+        case 'KeyK':
+          e.preventDefault();
+          e.stopPropagation();
+          handleFocusSearch();
+          break;
+        case 'Backslash':
+          e.preventDefault();
+          e.stopPropagation();
+          handleToggleSidebar();
+          break;
+        case 'KeyA':
+          e.preventDefault();
+          e.stopPropagation();
+          setActiveView('action-items');
+          break;
+        case 'Comma':
+          e.preventDefault();
+          e.stopPropagation();
+          setSettingsOpen(true);
+          break;
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown, { capture: true });
+    return () => window.removeEventListener('keydown', handleKeyDown, { capture: true });
+  }, [
+    settingsOpen,
+    folderDialog.open,
+    pendingDeleteFolder,
+    pendingDeleteNote,
+    handleCreateNote,
+    handleCreateMeetingNote,
+    handleFocusSearch,
+    handleToggleSidebar,
+  ]);
+
+  const handleSaveTypedDoc = useCallback(
+    async (noteId: string, doc: Record<string, unknown>) => {
+      await saveTypedNoteContent(noteId, doc);
+    },
+    []
+  );
+
+  const handleToggleActionItemFromView = async (
+    item: ActionItem,
+    checked: boolean
+  ) => {
+    const ok = await updateActionItem(item.id, { checked });
+    if (ok && checked) {
+      setToast({
+        kind: 'undo-action-item',
+        message: `Completed "${item.text.slice(0, 48)}${item.text.length > 48 ? '…' : ''}"`,
+        itemId: item.id,
+      });
     }
   };
 
@@ -215,6 +361,7 @@ export function App() {
         color,
       });
       setFilter({ kind: 'folder', folderId: created.id });
+      setActiveView('note');
     }
     setFolderDialog((prev) => ({ ...prev, open: false }));
   };
@@ -240,21 +387,27 @@ export function App() {
     setPendingDeleteNote(null);
   };
 
-  const handleQuickUndoRestore = async () => {
-    setUndoBusy(true);
-    try {
-      const manifest = await undoLastRestore();
-      setToast({
-        message: `Undid restore (${manifest.counts.folders} folders, ${manifest.counts.notes} notes restored).`,
-        canUndoRestore: false,
-      });
-    } catch (err) {
-      setToast({
-        message: err instanceof Error ? err.message : 'Could not undo restore.',
-        canUndoRestore: false,
-      });
-    } finally {
-      setUndoBusy(false);
+  const handleToastUndo = async () => {
+    if (!toast) return;
+    if (toast.kind === 'undo-restore') {
+      setUndoBusy(true);
+      try {
+        const manifest = await undoLastRestore();
+        setToast({
+          kind: 'info',
+          message: `Undid restore (${manifest.counts.folders} folders, ${manifest.counts.notes} notes restored).`,
+        });
+      } catch (err) {
+        setToast({
+          kind: 'info',
+          message: err instanceof Error ? err.message : 'Could not undo restore.',
+        });
+      } finally {
+        setUndoBusy(false);
+      }
+    } else if (toast.kind === 'undo-action-item') {
+      await updateActionItem(toast.itemId, { checked: false });
+      setToast(null);
     }
   };
 
@@ -266,58 +419,94 @@ export function App() {
       <Sidebar
         width={sidebarWidth}
         collapsed={sidebarCollapsed}
+        activeView={activeView}
         filter={filter}
         searchQuery={searchQuery}
+        searchInputRef={searchInputRef}
         folderTree={folderTree}
         folderById={folderById}
         visibleNotes={visibleNotes}
         selectedNoteId={selectedNote?.id ?? null}
         totalNoteCount={notes.length}
         unfiledNoteCount={unfiledNoteCount}
+        openActionItemCount={openActionItemCount}
         noteCountsByFolder={noteCountsByFolder}
+        openActionCountsByNote={openActionCountsByNote}
         showBackupReminder={showBackupReminder}
         lastBackupLabel={formatLastBackupLabel(lastBackupAt)}
         onWidthChange={setSidebarWidth}
         onWidthCommit={(w) => void setSetting(SETTING_KEYS.sidebarWidth, w)}
         onSelectFilter={(nextFilter) => {
           setFilter(nextFilter);
+          setActiveView('note');
           setSearchQuery('');
         }}
-        onSearchChange={setSearchQuery}
+        onSelectOpenActionItems={() => setActiveView('action-items')}
+        onSearchChange={(q) => {
+          setSearchQuery(q);
+          if (q.trim()) setActiveView('note');
+        }}
         onCreateFolder={handleOpenCreateFolder}
         onEditFolder={handleOpenEditFolder}
         onReorderFolder={(id, dir) => void reorderFolder(id, dir)}
         onRequestDeleteFolder={(f) => void handleRequestDeleteFolder(f)}
         onCreateNote={() => void handleCreateNote()}
-        onSelectNote={setSelectedNoteId}
+        onCreateMeetingNote={() => void handleCreateMeetingNote()}
+        onSelectNote={(noteId) => {
+          setSelectedNoteId(noteId);
+          setActiveView('note');
+        }}
         onRequestDeleteNote={setPendingDeleteNote}
         onOpenSettings={() => setSettingsOpen(true)}
         onDismissBackupReminder={() => setReminderDismissed(true)}
       />
 
-      <NoteWorkspace
-        note={selectedNote}
-        pageCount={selectedNotePageCount}
-        flatFolders={flatFolders}
-        sidebarCollapsed={sidebarCollapsed}
-        onToggleSidebar={handleToggleSidebar}
-        onOpenSettings={() => setSettingsOpen(true)}
-        onCreateNote={() => void handleCreateNote()}
-        onCreateFolder={() => handleOpenCreateFolder(null)}
-        onRenameNote={(id, title) => void renameNote(id, title)}
-        onMoveNote={(id, folderId) => void moveNoteToFolder(id, folderId)}
-        onRequestDeleteNote={setPendingDeleteNote}
-      />
+      {activeView === 'action-items' ? (
+        <OpenActionItemsView
+          actionItems={actionItems}
+          notes={notes}
+          folderById={folderById}
+          sidebarCollapsed={sidebarCollapsed}
+          onToggleSidebar={handleToggleSidebar}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenNote={(noteId) => {
+            setSelectedNoteId(noteId);
+            setActiveView('note');
+          }}
+          onToggleItem={(item, checked) =>
+            void handleToggleActionItemFromView(item, checked)
+          }
+          onChangeDueDate={(itemId, dueDate) =>
+            void updateActionItem(itemId, { dueDate })
+          }
+        />
+      ) : (
+        <NoteWorkspace
+          note={selectedNote}
+          pageCount={selectedNotePageCount}
+          flatFolders={flatFolders}
+          sidebarCollapsed={sidebarCollapsed}
+          onToggleSidebar={handleToggleSidebar}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onCreateNote={() => void handleCreateNote()}
+          onCreateMeetingNote={() => void handleCreateMeetingNote()}
+          onCreateFolder={() => handleOpenCreateFolder(null)}
+          onRenameNote={(id, title) => void renameNote(id, title)}
+          onSaveTypedDoc={handleSaveTypedDoc}
+          onMoveNote={(id, folderId) => void moveNoteToFolder(id, folderId)}
+          onRequestDeleteNote={setPendingDeleteNote}
+        />
+      )}
 
-      {/* Post-restore notification toast with one-tap Undo */}
+      {/* Notification toast with one-tap Undo (for restore rollback or action item check-off) */}
       {toast && (
         <div className="fixed bottom-5 right-5 z-40 max-w-md rounded-2xl bg-slate-900 dark:bg-slate-800 text-white shadow-xl border border-slate-700 px-4 py-3 flex items-center gap-3">
           <span className="text-sm">{toast.message}</span>
-          {toast.canUndoRestore && (
+          {(toast.kind === 'undo-restore' || toast.kind === 'undo-action-item') && (
             <button
               type="button"
               disabled={undoBusy}
-              onClick={() => void handleQuickUndoRestore()}
+              onClick={() => void handleToastUndo()}
               className="min-h-9 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold flex items-center gap-1.5 shrink-0 disabled:opacity-50"
             >
               <RotateCcw className="w-3.5 h-3.5" />
@@ -393,8 +582,8 @@ export function App() {
         confirmLabel="Delete Note"
         description={
           <p>
-            This permanently deletes this note and its pages from this iPad. This
-            cannot be undone unless you have a backup.
+            This permanently deletes this note and its contents from this device.
+            This cannot be undone unless you have a backup.
           </p>
         }
         onConfirm={() => void handleConfirmDeleteNote()}
@@ -409,7 +598,12 @@ export function App() {
         onClose={() => setSettingsOpen(false)}
         onRestored={(message, canUndo) => {
           setSelectedNoteId(null);
-          setToast({ message, canUndoRestore: canUndo });
+          setActiveView('note');
+          setToast(
+            canUndo
+              ? { kind: 'undo-restore', message }
+              : { kind: 'info', message }
+          );
         }}
       />
     </div>

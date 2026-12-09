@@ -1,10 +1,11 @@
-import { FileText, Trash2 } from 'lucide-react';
+import { CheckSquare, FileText, Trash2 } from 'lucide-react';
 import type { Folder, Note } from '../types/models';
 
 interface NoteListProps {
   notes: Note[];
   selectedNoteId: string | null;
   folderById: Map<string, Folder>;
+  openActionCountsByNote: Map<string, number>;
   showFolderBadge: boolean;
   emptyMessage: string;
   onSelectNote: (noteId: string) => void;
@@ -19,12 +20,13 @@ const dateFormatter = new Intl.DateTimeFormat(undefined, {
 
 /**
  * Scrollable list of notes inside the sidebar showing title, last modified date,
- * optional folder badge (in All Notes / Search), and a safe delete button.
+ * optional folder badge, open action-item count, and a safe delete button.
  */
 export function NoteList({
   notes,
   selectedNoteId,
   folderById,
+  openActionCountsByNote,
   showFolderBadge,
   emptyMessage,
   onSelectNote,
@@ -43,6 +45,7 @@ export function NoteList({
       {notes.map((note) => {
         const isSelected = note.id === selectedNoteId;
         const folder = note.folderId ? folderById.get(note.folderId) : null;
+        const openTasks = openActionCountsByNote.get(note.id) ?? 0;
 
         return (
           <div
@@ -74,9 +77,24 @@ export function NoteList({
                       : 'text-slate-500 dark:text-slate-400'
                   }`}
                 >
-                  <span>{dateFormatter.format(note.updatedAt)}</span>
+                  <span className="shrink-0">
+                    {dateFormatter.format(note.updatedAt)}
+                  </span>
+                  {openTasks > 0 && (
+                    <span
+                      title={`${openTasks} open action ${openTasks === 1 ? 'item' : 'items'}`}
+                      className={`inline-flex items-center gap-0.5 tabular-nums shrink-0 ${
+                        isSelected
+                          ? 'text-blue-100'
+                          : 'text-blue-600 dark:text-blue-400'
+                      }`}
+                    >
+                      <CheckSquare className="w-3 h-3" />
+                      {openTasks}
+                    </span>
+                  )}
                   {showFolderBadge && (
-                    <span className="inline-flex items-center gap-1 truncate max-w-[140px]">
+                    <span className="inline-flex items-center gap-1 truncate max-w-[120px]">
                       <span
                         className="w-2 h-2 rounded-full shrink-0"
                         style={{

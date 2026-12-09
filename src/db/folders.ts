@@ -1,4 +1,5 @@
 import { db } from './database';
+import { getOrCreateDeviceId } from './settings';
 import {
   DEFAULT_FOLDER_COLOR,
   type Folder,
@@ -12,7 +13,10 @@ export async function createFolder(params: {
   color?: string;
 }): Promise<Folder> {
   const trimmed = params.name.trim() || 'Untitled Folder';
-  const siblings = await getSiblingFolders(params.parentId);
+  const [siblings, deviceId] = await Promise.all([
+    getSiblingFolders(params.parentId),
+    getOrCreateDeviceId(),
+  ]);
   const maxOrder = siblings.reduce((max, f) => Math.max(max, f.order), -1);
   const now = Date.now();
 
@@ -24,6 +28,8 @@ export async function createFolder(params: {
     order: maxOrder + 1,
     createdAt: now,
     updatedAt: now,
+    updatedByDeviceId: deviceId,
+    deletedAt: null,
   };
 
   await db.folders.add(folder);
@@ -34,12 +40,22 @@ export async function createFolder(params: {
 export async function renameFolder(id: string, name: string): Promise<void> {
   const trimmed = name.trim();
   if (!trimmed) return;
-  await db.folders.update(id, { name: trimmed, updatedAt: Date.now() });
+  const deviceId = await getOrCreateDeviceId();
+  await db.folders.update(id, {
+    name: trimmed,
+    updatedAt: Date.now(),
+    updatedByDeviceId: deviceId,
+  });
 }
 
 /** Changes a folder's accent color. */
 export async function recolorFolder(id: string, color: string): Promise<void> {
-  await db.folders.update(id, { color, updatedAt: Date.now() });
+  const deviceId = await getOrCreateDeviceId();
+  await db.folders.update(id, {
+    color,
+    updatedAt: Date.now(),
+    updatedByDeviceId: deviceId,
+  });
 }
 
 /** Moves a folder up or down among its siblings and normalizes sibling order values. */
@@ -50,14 +66,16 @@ export async function reorderFolder(
   const target = await db.folders.get(id);
   if (!target) return;
 
-  const siblings = await getSiblingFolders(target.parentId);
+  const [siblings, deviceId] = await Promise.all([
+    getSiblingFolders(target.parentId),
+    getOrCreateDeviceId(),
+  ]);
   const currentIndex = siblings.findIndex((f) => f.id === id);
   if (currentIndex === -1) return;
 
   const swapIndex = direction === 'up' ? currentIndex - 1 : currentIndex + 1;
   if (swapIndex < 0 || swapIndex >= siblings.length) return;
 
-  // Swap positions in memory, then persist clean 0..n-1 order numbers in one transaction
   const reordered = [...siblings];
   const [moved] = reordered.splice(currentIndex, 1);
   reordered.splice(swapIndex, 0, moved);
@@ -65,7 +83,11 @@ export async function reorderFolder(
   const now = Date.now();
   await db.transaction('rw', db.folders, async () => {
     for (let i = 0; i < reordered.length; i++) {
-      await db.folders.update(reordered[i].id, { order: i, updatedAt: now });
+      await db.folders.update(reordered[i].id, {
+        order: i,
+        updatedAt: now,
+        updatedByDeviceId: deviceId,
+      });
     }
   });
 }
@@ -92,21 +114,24 @@ export async function getFolderDeleteImpact(
  * them to "Unfiled" (folderId = null) inside one atomic transaction.
  */
 export async function deleteFolderSafely(folderId: string): Promise<void> {
+  const deviceId = await getOrCreateDeviceId();
   await db.transaction('rw', db.folders, db.notes, async () => {
     const allFolders = await db.folders.toArray();
     const affectedIds = collectFolderAndDescendantIds(folderId, allFolders);
     const now = Date.now();
 
-    // Move all notes inside the deleted folder subtree to Unfiled
     const affectedNotes = await db.notes
       .filter((note) => note.folderId !== null && affectedIds.has(note.folderId))
       .toArray();
 
     for (const note of affectedNotes) {
-      await db.notes.update(note.id, { folderId: null, updatedAt: now });
+      await db.notes.update(note.id, {
+        folderId: null,
+        updatedAt: now,
+        updatedByDeviceId: deviceId,
+      });
     }
 
-    // Delete the folder and its descendant folders
     await db.folders.bulkDelete([...affectedIds]);
   });
 }
@@ -117,7 +142,6 @@ export function buildFolderTree(folders: Folder[]): FolderNode[] {
   const validIds = new Set(folders.map((f) => f.id));
 
   for (const folder of folders) {
-    // If a parent was somehow missing, treat as top-level so nothing gets lost
     const parentKey =
       folder.parentId && validIds.has(folder.parentId) ? folder.parentId : null;
     const list = byParent.get(parentKey) ?? [];
@@ -133,7 +157,7 @@ export function buildFolderTree(folders: Folder[]): FolderNode[] {
     const nodes: FolderNode[] = [];
 
     for (const folder of children) {
-      if (visited.has(folder.id)) continue; // Guard against accidental cycles
+      if (visited.has(folder.id)) continue;
       visited.add(folder.id);
       nodes.push({
         folder,
@@ -157,6 +181,27 @@ export function flattenFolderTree(
     result.push(...flattenFolderTree(node.children, depth + 1));
   }
   return result;
+}
+
+/** Returns a breadcrumb path string like "Operations / Weekly Meetings" for a folder. */
+export function getFolderPathLabel(
+  folderId: string | null,
+  folderById: Map<string, Folder>
+): string {
+  if (!folderId) return 'Unfiled';
+  const parts: string[] = [];
+  const visited = new Set<string>();
+  let currentId: string | null = folderId;
+
+  while (currentId && !visited.has(currentId)) {
+    visited.add(currentId);
+    const folder = folderById.get(currentId);
+    if (!folder) break;
+    parts.unshift(folder.name);
+    currentId = folder.parentId;
+  }
+
+  return parts.length > 0 ? parts.join(' / ') : 'Unfiled';
 }
 
 /** Collects a folder ID and all of its descendant folder IDs. */

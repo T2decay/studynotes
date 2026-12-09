@@ -10,6 +10,10 @@ import {
 import { APP_VERSION, DB_SCHEMA_VERSION, db } from '../db/database';
 import { SETTING_KEYS, setSetting } from '../db/settings';
 import {
+  createEmptyTypedDoc,
+  normalizeAndExtractDoc,
+} from '../editor/extractDocData';
+import {
   clearOpfsDir,
   commitStagedAssets,
   createOpfsChunkWriter,
@@ -18,10 +22,12 @@ import {
   type OpfsChunkWriter,
 } from './opfs';
 import type {
+  ActionItem,
   BackupDatabaseDump,
   BackupInspection,
   BackupManifest,
   BackupProgress,
+  Note,
 } from '../types/models';
 
 const BACKUP_FORMAT = 'studynotes-backup';
@@ -44,6 +50,7 @@ export interface BackupSizeEstimate {
   noteCount: number;
   pageCount: number;
   assetCount: number;
+  actionItemCount: number;
 }
 
 export interface RestoreResult {
@@ -74,14 +81,15 @@ export function formatBytes(bytes: number): string {
 
 /** Returns true if the app currently contains any user data worth protecting before a restore. */
 export async function hasExistingDataToProtect(): Promise<boolean> {
-  const [folders, notes, pages, strokes, assets] = await Promise.all([
+  const [folders, notes, pages, strokes, assets, actionItems] = await Promise.all([
     db.folders.count(),
     db.notes.count(),
     db.pages.count(),
     db.strokes.count(),
     db.assets.count(),
+    db.actionItems.count(),
   ]);
-  return folders + notes + pages + strokes + assets > 0;
+  return folders + notes + pages + strokes + assets + actionItems > 0;
 }
 
 /**
@@ -91,16 +99,26 @@ export async function hasExistingDataToProtect(): Promise<boolean> {
  *   byteSize is added 1:1 plus ~120 bytes of ZIP header overhead per file.
  */
 export async function estimateBackupSize(): Promise<BackupSizeEstimate> {
-  const [folders, notes, pages, strokes, assets, settings] = await Promise.all([
-    db.folders.toArray(),
-    db.notes.toArray(),
-    db.pages.toArray(),
-    db.strokes.toArray(),
-    db.assets.toArray(),
-    db.settings.toArray(),
-  ]);
+  const [folders, notes, pages, strokes, assets, actionItems, settings] =
+    await Promise.all([
+      db.folders.toArray(),
+      db.notes.toArray(),
+      db.pages.toArray(),
+      db.strokes.toArray(),
+      db.assets.toArray(),
+      db.actionItems.toArray(),
+      db.settings.toArray(),
+    ]);
 
-  const rawJson = JSON.stringify({ folders, notes, pages, strokes, assets, settings });
+  const rawJson = JSON.stringify({
+    folders,
+    notes,
+    pages,
+    strokes,
+    assets,
+    actionItems,
+    settings,
+  });
   const rawJsonBytes = strToU8(rawJson).byteLength;
   const estimatedMetadataBytes = Math.max(400, Math.round(rawJsonBytes * 0.45));
   const assetsBytes = assets.reduce((sum, asset) => sum + (asset.byteSize || 0), 0);
@@ -114,6 +132,7 @@ export async function estimateBackupSize(): Promise<BackupSizeEstimate> {
     noteCount: notes.length,
     pageCount: pages.length,
     assetCount: assets.length,
+    actionItemCount: actionItems.length,
   };
 }
 
@@ -131,18 +150,22 @@ async function streamBackupZip(
 ): Promise<void> {
   onProgress?.({ phase: 'preparing', label: 'Reading your notes…', percent: 5 });
 
-  const [folders, notes, pages, strokes, assets, allSettings] = await Promise.all([
-    db.folders.toArray(),
-    db.notes.toArray(),
-    db.pages.toArray(),
-    db.strokes.toArray(),
-    db.assets.toArray(),
-    db.settings.toArray(),
-  ]);
+  const [folders, notes, pages, strokes, assets, actionItems, allSettings] =
+    await Promise.all([
+      db.folders.toArray(),
+      db.notes.toArray(),
+      db.pages.toArray(),
+      db.strokes.toArray(),
+      db.assets.toArray(),
+      db.actionItems.toArray(),
+      db.settings.toArray(),
+    ]);
 
-  // Do not export device-local preRestoreBackupAt metadata inside user backups
+  // Do not export device-local preRestoreBackupAt or deviceId inside user backups
   const settings = allSettings.filter(
-    (entry) => entry.key !== SETTING_KEYS.preRestoreBackupAt
+    (entry) =>
+      entry.key !== SETTING_KEYS.preRestoreBackupAt &&
+      entry.key !== SETTING_KEYS.deviceId
   );
 
   const manifest: BackupManifest = {
@@ -156,6 +179,7 @@ async function streamBackupZip(
       pages: pages.length,
       strokes: strokes.length,
       assets: assets.length,
+      actionItems: actionItems.length,
     },
   };
 
@@ -165,6 +189,7 @@ async function streamBackupZip(
     pages,
     strokes,
     assets,
+    actionItems,
     settings,
   };
 
@@ -209,7 +234,6 @@ async function streamBackupZip(
     const file = await readOpfsFile('assets', asset.id);
     if (!file) continue;
 
-    // ZipPassThrough stores bytes as-is (ZIP method 0 / level 0)
     const assetEntry = new ZipPassThrough(`assets/${asset.id}`);
     zip.add(assetEntry);
 
@@ -251,7 +275,7 @@ function buildBackupFileName(): string {
 }
 
 /**
- * Exports all notes, folders, pages, strokes, and assets into a single
+ * Exports all notes, folders, action items, pages, strokes, and assets into a single
  * `.studynotes.zip` file and opens the iPad Share Sheet (or browser download fallback).
  */
 export async function exportBackupToDevice(
@@ -259,7 +283,6 @@ export async function exportBackupToDevice(
 ): Promise<ExportBackupResult> {
   const fileName = buildBackupFileName();
 
-  // Stream directly into OPFS (via Web Worker) so large backups stay out of RAM
   await clearOpfsDir('exports');
   const writer = await createOpfsChunkWriter('exports', fileName);
 
@@ -277,7 +300,7 @@ export async function exportBackupToDevice(
   return shareOrDownloadBackupFile(backupFile);
 }
 
-/** Triggers the iPad Share Sheet (or browser download) for an already-built backup File. */
+/** Triggers the Share Sheet (or browser download) for an already-built backup File. */
 export async function shareOrDownloadBackupFile(
   backupFile: File
 ): Promise<ExportBackupResult> {
@@ -288,7 +311,6 @@ export async function shareOrDownloadBackupFile(
 
   if (canUseShareSheet) {
     try {
-      // Pass only `files` (avoiding `title`/`text` avoids known iOS Safari Web Share quirks)
       await navigator.share({
         files: [backupFile],
       });
@@ -436,13 +458,8 @@ export async function inspectBackupFile(file: File): Promise<BackupInspection> {
 }
 
 /**
- * Restores all data from a `.studynotes.zip` file:
- * 1. If the app currently has data to protect (and skipSafetySnapshot is not set),
- *    saves an automatic safety snapshot first so a mistaken restore can be undone.
- *    If the app is empty (e.g. fresh reinstall), skips the unnecessary snapshot.
- * 2. Streams the ZIP in 512 KB chunks, writing any PDF/image assets to staging.
- * 3. Validates the database dump completely before touching live data.
- * 4. Atomically replaces stored assets and IndexedDB tables in one transaction.
+ * Restores all data from a `.studynotes.zip` file (supports both Phase 1 v1
+ * backups and Phase 2 v2 backups seamlessly).
  */
 export async function restoreFromBackupFile(
   file: File,
@@ -568,6 +585,68 @@ export async function restoreFromBackupFile(
       throw new Error('Backup data is invalid or incomplete.');
     }
 
+    // Upgrade v1 notes cleanly into v2 format and ensure actionItems index stays consistent
+    const pagesByNote = new Map<string, typeof dump.pages>();
+    for (const p of dump.pages) {
+      const list = pagesByNote.get(p.noteId) ?? [];
+      list.push(p);
+      pagesByNote.set(p.noteId, list);
+    }
+    const pageIdsWithStrokes = new Set(dump.strokes.map((s) => s.pageId));
+
+    const rebuiltActionItems: ActionItem[] = [];
+    const normalizedNotes: Note[] = dump.notes.map((rawNote) => {
+      const note = rawNote as Partial<Note> & {
+        id: string;
+        folderId: string | null;
+        title: string;
+        createdAt: number;
+        updatedAt: number;
+      };
+
+      if (note.kind === 'canvas') {
+        return {
+          ...note,
+          kind: 'canvas',
+          doc: null,
+          plainText: note.plainText ?? '',
+          deletedAt: note.deletedAt ?? null,
+        };
+      }
+
+      if (!note.kind) {
+        // Phase 1 v1 backup note: keep as canvas only if it has media/strokes; else typed
+        const notePages = pagesByNote.get(note.id) ?? [];
+        const hasMediaOrStrokes = notePages.some(
+          (p) => p.background?.kind !== 'blank' || pageIdsWithStrokes.has(p.id)
+        );
+        if (hasMediaOrStrokes) {
+          return {
+            ...note,
+            kind: 'canvas',
+            doc: null,
+            plainText: '',
+            deletedAt: null,
+          };
+        }
+      }
+
+      const extracted = normalizeAndExtractDoc(
+        note.doc ?? createEmptyTypedDoc(),
+        note.id,
+        note.updatedAt
+      );
+      rebuiltActionItems.push(...extracted.actionItems);
+
+      return {
+        ...note,
+        kind: 'typed',
+        doc: extracted.doc,
+        plainText: extracted.plainText,
+        deletedAt: note.deletedAt ?? null,
+      };
+    });
+
     // Step 4: Commit staged binary assets and atomically replace IndexedDB tables
     onProgress?.({
       phase: 'restoring',
@@ -578,10 +657,19 @@ export async function restoreFromBackupFile(
     const expectedAssetIds = new Set(dump.assets.map((a) => a.id));
     await commitStagedAssets(expectedAssetIds);
 
+    // Preserve this device's own deviceId across restores
+    const currentDeviceIdEntry = await db.settings.get(SETTING_KEYS.deviceId);
     const restoredSettings = Array.isArray(dump.settings)
-      ? dump.settings.filter((s) => s.key !== SETTING_KEYS.preRestoreBackupAt)
+      ? dump.settings.filter(
+          (s) =>
+            s.key !== SETTING_KEYS.preRestoreBackupAt &&
+            s.key !== SETTING_KEYS.deviceId
+        )
       : [];
 
+    if (currentDeviceIdEntry) {
+      restoredSettings.push(currentDeviceIdEntry);
+    }
     if (safetyTimestamp !== null) {
       restoredSettings.push({
         key: SETTING_KEYS.preRestoreBackupAt,
@@ -591,7 +679,15 @@ export async function restoreFromBackupFile(
 
     await db.transaction(
       'rw',
-      [db.folders, db.notes, db.pages, db.strokes, db.assets, db.settings],
+      [
+        db.folders,
+        db.notes,
+        db.pages,
+        db.strokes,
+        db.assets,
+        db.actionItems,
+        db.settings,
+      ],
       async () => {
         await Promise.all([
           db.folders.clear(),
@@ -599,14 +695,18 @@ export async function restoreFromBackupFile(
           db.pages.clear(),
           db.strokes.clear(),
           db.assets.clear(),
+          db.actionItems.clear(),
           db.settings.clear(),
         ]);
 
         if (dump.folders.length > 0) await db.folders.bulkAdd(dump.folders);
-        if (dump.notes.length > 0) await db.notes.bulkAdd(dump.notes);
+        if (normalizedNotes.length > 0) await db.notes.bulkAdd(normalizedNotes);
         if (dump.pages.length > 0) await db.pages.bulkAdd(dump.pages);
         if (dump.strokes.length > 0) await db.strokes.bulkAdd(dump.strokes);
         if (dump.assets.length > 0) await db.assets.bulkAdd(dump.assets);
+        if (rebuiltActionItems.length > 0) {
+          await db.actionItems.bulkAdd(rebuiltActionItems);
+        }
         if (restoredSettings.length > 0) await db.settings.bulkPut(restoredSettings);
       }
     );

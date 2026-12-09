@@ -175,17 +175,27 @@ export async function getStorageStatus(): Promise<StorageStatus> {
 async function measureAppDataBytes(backend: StorageBackendKind): Promise<number> {
   let total = 0;
 
-  // 1. Measure IndexedDB metadata (folders, notes, pages, strokes, assets, settings)
+  // 1. Measure IndexedDB metadata (folders, notes, pages, strokes, assets, actionItems, settings)
   try {
-    const [folders, notes, pages, strokes, assets, settings] = await Promise.all([
-      db.folders.toArray(),
-      db.notes.toArray(),
-      db.pages.toArray(),
-      db.strokes.toArray(),
-      db.assets.toArray(),
-      db.settings.toArray(),
-    ]);
-    const json = JSON.stringify({ folders, notes, pages, strokes, assets, settings });
+    const [folders, notes, pages, strokes, assets, actionItems, settings] =
+      await Promise.all([
+        db.folders.toArray(),
+        db.notes.toArray(),
+        db.pages.toArray(),
+        db.strokes.toArray(),
+        db.assets.toArray(),
+        db.actionItems.toArray(),
+        db.settings.toArray(),
+      ]);
+    const json = JSON.stringify({
+      folders,
+      notes,
+      pages,
+      strokes,
+      assets,
+      actionItems,
+      settings,
+    });
     total += new TextEncoder().encode(json).byteLength;
   } catch {
     // Ignore

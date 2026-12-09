@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Download,
   HardDrive,
+  Keyboard,
   RotateCcw,
   Share,
   ShieldCheck,
@@ -43,10 +44,25 @@ const dateTimeFormatter = new Intl.DateTimeFormat(undefined, {
   timeStyle: 'short',
 });
 
+const SHORTCUTS = [
+  { keys: '⌃ ⌥ N', label: 'New typed note' },
+  { keys: '⌃ ⌥ M', label: 'New Meeting Note' },
+  { keys: '⌃ ⌥ K', label: 'Search notes' },
+  { keys: '⌃ ⌥ A', label: 'Open Action Items' },
+  { keys: '⌃ ⌥ \\', label: 'Toggle sidebar' },
+  { keys: '⌃ ⌥ ,', label: 'Settings & Backup' },
+  { keys: '⌃ ⌥ 1–3', label: 'Heading 1, 2, or 3 (in editor)' },
+  { keys: '⌃ ⌥ 0', label: 'Normal text (in editor)' },
+  { keys: '⌘ ⇧ 9', label: 'Action item checkbox (in editor)' },
+  { keys: '⌘ ⇧ 8 / 7', label: 'Bullet / numbered list (in editor)' },
+  { keys: '⌘ B / ⌘ I', label: 'Bold / italic (in editor)' },
+  { keys: '⌘ Z / ⌘ ⇧ Z', label: 'Undo / redo (in editor)' },
+];
+
 /**
  * Settings modal built on the native HTML <dialog> element.
- * Handles full backup export (iPad Share Sheet), safe restore with automatic
- * pre-restore snapshot, undo last restore, estimated backup size, and storage info.
+ * Handles full backup export, safe restore with automatic pre-restore snapshot,
+ * undo last restore, estimated backup size, storage info, and Mac shortcut reference.
  */
 export function SettingsModal({
   open,
@@ -72,13 +88,11 @@ export function SettingsModal({
   } | null>(null);
   const [pendingShareFile, setPendingShareFile] = useState<File | null>(null);
 
-  // Restore confirmation state
   const [pendingRestore, setPendingRestore] = useState<{
     file: File;
     inspection: BackupInspection;
   } | null>(null);
 
-  // If saving the automatic safety snapshot fails for any reason, let user choose to continue
   const [safetyFailurePrompt, setSafetyFailurePrompt] = useState<{
     file: File;
     reason: string;
@@ -245,7 +259,6 @@ export function SettingsModal({
       onClose();
     } catch (err) {
       if (err instanceof SafetySnapshotError) {
-        // Explain the failure clearly and let the user choose whether to continue without a safety backup
         setSafetyFailurePrompt({ file, reason: err.message });
       } else {
         setStatusMessage({
@@ -342,7 +355,6 @@ export function SettingsModal({
                 Backup &amp; Restore
               </h3>
 
-              {/* Backup status & estimated size summary */}
               <div className="rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 p-4 space-y-2.5 text-sm">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-slate-600 dark:text-slate-400">Last backup</span>
@@ -363,9 +375,10 @@ export function SettingsModal({
                     {estimate.folderCount}{' '}
                     {estimate.folderCount === 1 ? 'folder' : 'folders'} ·{' '}
                     {estimate.noteCount}{' '}
-                    {estimate.noteCount === 1 ? 'note' : 'notes'} ·{' '}
-                    {estimate.pageCount}{' '}
-                    {estimate.pageCount === 1 ? 'page' : 'pages'}
+                    {estimate.noteCount === 1 ? 'note' : 'notes'}
+                    {estimate.actionItemCount > 0
+                      ? ` · ${estimate.actionItemCount} action ${estimate.actionItemCount === 1 ? 'item' : 'items'}`
+                      : ''}
                     {estimate.assetCount > 0
                       ? ` · ${estimate.assetCount} attached ${estimate.assetCount === 1 ? 'file' : 'files'}`
                       : ''}
@@ -373,7 +386,6 @@ export function SettingsModal({
                 )}
               </div>
 
-              {/* Progress indicator */}
               {progress && (
                 <div className="rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900 p-3.5 space-y-2">
                   <div className="flex items-center justify-between text-xs font-medium text-blue-800 dark:text-blue-200">
@@ -389,7 +401,6 @@ export function SettingsModal({
                 </div>
               )}
 
-              {/* Feedback banner */}
               {statusMessage && (
                 <div
                   className={`rounded-xl p-3.5 text-sm ${
@@ -404,7 +415,6 @@ export function SettingsModal({
                 </div>
               )}
 
-              {/* Action buttons */}
               <div className="space-y-2.5">
                 {pendingShareFile ? (
                   <button
@@ -438,7 +448,6 @@ export function SettingsModal({
                   Restore from backup
                 </button>
 
-                {/* Hidden file input; includes .zip & application/zip so iPadOS Files never greys out backups */}
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -447,7 +456,6 @@ export function SettingsModal({
                   className="hidden"
                 />
 
-                {/* Automatic pre-restore safety snapshot rollback */}
                 {safetyAvailable && (
                   <button
                     type="button"
@@ -468,8 +476,40 @@ export function SettingsModal({
 
               <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
                 Saves one <code className="font-mono">.studynotes.zip</code> file to
-                Files / iCloud Drive via the Share Sheet. PDFs and photos are stored
-                without recompression so large semester backups stay fast.
+                Files / iCloud Drive (or Downloads on Mac). Includes all typed notes,
+                action items, folders, and attachments.
+              </p>
+            </section>
+
+            {/* Keyboard shortcuts reference for Mac */}
+            <section className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                <Keyboard className="w-3.5 h-3.5" />
+                Mac Keyboard Shortcuts
+              </h3>
+
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 divide-y divide-slate-200/70 dark:divide-slate-800/80 text-xs">
+                {SHORTCUTS.map((row) => (
+                  <div
+                    key={row.keys}
+                    className="flex items-center justify-between gap-3 px-3.5 py-2"
+                  >
+                    <span className="text-slate-600 dark:text-slate-300">
+                      {row.label}
+                    </span>
+                    <kbd className="px-2 py-0.5 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono text-[11px] font-medium text-slate-800 dark:text-slate-200 shrink-0">
+                      {row.keys}
+                    </kbd>
+                  </div>
+                ))}
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                App shortcuts use <strong>Control + Option (⌃⌥)</strong> so Safari and
+                Chrome never intercept them. You can also type{' '}
+                <code className="font-mono"># </code>,{' '}
+                <code className="font-mono">- </code>,{' '}
+                <code className="font-mono">1. </code>, or{' '}
+                <code className="font-mono">[] </code> directly in a note.
               </p>
             </section>
 
@@ -532,7 +572,7 @@ export function SettingsModal({
                         ? 'IndexedDB storage'
                         : 'Checking storage…'}
                   </span>
-                  <span>All data stays on this iPad</span>
+                  <span>All data stays on this device</span>
                 </div>
               </div>
             </section>
@@ -569,16 +609,18 @@ export function SettingsModal({
                     ? 'note'
                     : 'notes'}
                 </li>
-                <li>
-                  {pendingRestore.inspection.manifest.counts.pages}{' '}
-                  {pendingRestore.inspection.manifest.counts.pages === 1
-                    ? 'page'
-                    : 'pages'}
-                </li>
+                {(pendingRestore.inspection.manifest.counts.actionItems ?? 0) > 0 && (
+                  <li>
+                    {pendingRestore.inspection.manifest.counts.actionItems} action{' '}
+                    {pendingRestore.inspection.manifest.counts.actionItems === 1
+                      ? 'item'
+                      : 'items'}
+                  </li>
+                )}
               </ul>
               <p className="text-xs text-slate-500 dark:text-slate-400 pt-1">
                 {hasCurrentData
-                  ? 'This will replace the notes currently on this iPad. A safety backup of your current notes will be saved automatically first so you can undo the restore if needed.'
+                  ? 'This will replace the notes currently on this device. A safety backup of your current notes will be saved automatically first so you can undo the restore if needed.'
                   : 'StudyNotes is currently empty, so this backup will be restored directly.'}
               </p>
             </div>

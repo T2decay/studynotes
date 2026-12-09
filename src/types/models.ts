@@ -1,8 +1,10 @@
 /**
  * Shared TypeScript data models for StudyNotes.
  *
- * Designed in Phase 1 to support Phases 2–4 (PDF/photo imports, vector
- * handwriting, and page editing) without breaking schema changes.
+ * Schema v2 adds typed rich-text notes (TipTap JSON), indexed action items with
+ * optional local due dates, and sync-ready metadata (`updatedByDeviceId`, `deletedAt`)
+ * for a possible later Google Drive sync — while preserving all Phase 1 tables for
+ * future PDF/photo import (Phase 4) and handwriting (Phase 5).
  */
 
 // Standard US Letter page size in PDF points (1 inch = 72 points)
@@ -25,9 +27,11 @@ export const FOLDER_COLORS = [
 
 export const DEFAULT_FOLDER_COLOR = FOLDER_COLORS[0].hex;
 
+export type NoteKind = 'typed' | 'canvas';
+
 export interface Folder {
   id: string;
-  /** null means top-level folder (e.g. a Semester); otherwise parent folder ID */
+  /** null means top-level folder; otherwise parent folder ID */
   parentId: string | null;
   name: string;
   color: string;
@@ -35,6 +39,9 @@ export interface Folder {
   order: number;
   createdAt: number;
   updatedAt: number;
+  /** Sync-ready metadata for optional Phase 6 Google Drive sync */
+  updatedByDeviceId?: string;
+  deletedAt?: number | null;
 }
 
 export interface FolderNode {
@@ -46,8 +53,34 @@ export interface Note {
   id: string;
   /** null means "Unfiled" */
   folderId: string | null;
+  /** 'typed' for TipTap rich text notes; 'canvas' for PDF/handwriting notes */
+  kind: NoteKind;
   title: string;
+  /** TipTap JSON document when kind === 'typed'; null for canvas notes */
+  doc: Record<string, unknown> | null;
+  /** Cached plain text extracted from `doc` for instant search and Phase 3 export */
+  plainText: string;
   createdAt: number;
+  updatedAt: number;
+  /** Sync-ready metadata for optional Phase 6 Google Drive sync */
+  updatedByDeviceId?: string;
+  deletedAt?: number | null;
+}
+
+/**
+ * Indexed action item extracted from a typed note's TipTap taskItem nodes.
+ * Kept automatically in two-way sync with `Note.doc`.
+ */
+export interface ActionItem {
+  /** Stable UUID stored on the TipTap taskItem node (`attrs.itemId`) */
+  id: string;
+  noteId: string;
+  text: string;
+  checked: boolean;
+  /** Optional local ISO date string 'YYYY-MM-DD' (timezone-safe for Phase 3 .ics) */
+  dueDate: string | null;
+  /** Position order inside the note (0, 1, 2, ...) */
+  order: number;
   updatedAt: number;
 }
 
@@ -75,8 +108,10 @@ export interface StrokePoint {
   x: number;
   /** Y coordinate in page PDF points (0..heightPt), independent of zoom */
   y: number;
-  /** Relative timestamp in ms for speed-based thinning (Apple Pencil USB-C) */
+  /** Relative timestamp in ms for speed-based thinning when Pencil lacks pressure */
   t: number;
+  /** Optional pressure (0..1) when Pencil supports pressure in Phase 5 */
+  p?: number;
 }
 
 export interface Stroke {
@@ -118,6 +153,7 @@ export interface BackupManifest {
     pages: number;
     strokes: number;
     assets: number;
+    actionItems?: number;
   };
 }
 
@@ -128,6 +164,8 @@ export interface BackupDatabaseDump {
   strokes: Stroke[];
   assets: AssetRecord[];
   settings: SettingEntry[];
+  /** Present in schemaVersion >= 2 backups; omitted in Phase 1 backups */
+  actionItems?: ActionItem[];
 }
 
 export interface BackupInspection {
